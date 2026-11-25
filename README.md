@@ -98,3 +98,53 @@ erDiagram
 ## Дополнительное задание
 
 Выбрали пакет dbt_utils. Календарь dim_dates собираем макросом date_spine. Первый заказ был 2026-03-01, последний 2026-07-11. Конец в макросе ставим на день позже (тк date_spine последнюю дату не включает). Итого получаем 133 дня
+
+# Домашнее задание 2. Пайплайн на Spark
+
+Загружаем таблицы магазина из PostgreSQL в MinIO (бакет de-course) и считаем по ним витрину на PySpark. Код лежит в папке spark, по папке на каждую таблицу, в каждой пара файлов .py и .sh
+
+| Слой | Таблицы | Как грузим |
+|---|---|---|
+| raw | orders, payments, events | инкремент за окно в 3 дня, при пустом приемнике полная загрузка |
+| raw | customers, products, product_categories, order_items | полный снимок без партиций |
+| staging | stg_orders, stg_payments | читаем raw только за окно |
+| intermediate | int_orders_with_payments | заказы с итогами по платежам за окно |
+| marts | fct_orders | заказы без тестовых за окно |
+
+Окно - это [LOAD_DATE - 3 дня; LOAD_DATE). Записи идут через mode("overwrite") и partitionBy при partitionOverwriteMode=dynamic, то есть перезаписываются только партиции окна. Поэтому повторный запуск с той же датой не дает дублей и не трогает старые дни. pending-платежи (paid_at IS NULL) лежат в партиции __HIVE_DEFAULT_PARTITION__ и перечитываются при каждом запуске
+
+Ответы на вопросы задания написаны комментариями в spark/raw/customers/customers.py, orders/orders.py, payments/payments.py и order_items/order_items.py
+
+## Запуск
+
+Нужен стенд практики 7. Репозиторий клонируем в папку study стенда, тк она примонтирована в ubuntu-vm как /home/student/study
+
+```bash
+git clone https://github.com/ssneeak/magnit_tech.git <папка стенда>/study/store_hse
+```
+
+Перед первым запуском в MinIO должен быть бакет de-course (раздел 0 ноутбука Practice_7_spark.ipynb). Один скрипт запускается так:
+
+```bash
+docker exec ubuntu-vm bash -c 'cd /home/student/study/store_hse/spark/raw/orders && bash orders.sh --load-date 2026-03-05'
+```
+
+Автопроверки за одну дату:
+
+```bash
+docker exec ubuntu-vm bash -c 'cd /home/student/study/store_hse/spark_check && bash run_check.sh --load-date 2026-03-05 --log-file checks.log'
+```
+
+runner.sh запускаем с компьютера, а не из ubuntu-vm. Он сам вызывает docker exec ubuntu-vm, а внутри контейнера docker нет
+
+```bash
+bash <папка стенда>/study/store_hse/spark_check/runner.sh
+```
+
+За 2026-03-05 и 2026-03-06 все проверки проходят. Повторный запуск за 2026-03-06 перезаписал в инкрементных таблицах только партиции 2026-03-03, 2026-03-04, 2026-03-05 и партицию pending, остальные дни не изменились. Полные снимки перезаписываются целиком, как и должны
+
+## Что заметили
+
+int_orders_with_payments по заданию читает и заказы, и платежи только за окно. Например, заказ 107 создан 2026-03-04, а возврат по нему прошел 2026-03-05. Запуск за 2026-03-05 возврата еще не видит, и у заказа net_paid_amount = 700. Запуск за 2026-03-06 видит оба события и исправляет итог на 0
+
+Так работает, пока возврат приходит не позже чем через 2 дня после заказа. В наших данных так и есть, самый поздний возврат приходит через 2 дня. Если возврат придет через 3 дня и позже, то заказ к этому моменту уже выйдет из окна, итоги по нему не пересчитаются и возврат в них не попадет
